@@ -1,0 +1,3 @@
+---
+# Override in group_vars (e.g. mysql_datadir: /data/mysql). Package default is /var/lib/mysql.
+mysql_datadir: /var/lib/mysql

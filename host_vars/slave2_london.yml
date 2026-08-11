@@ -1,0 +1,4 @@
+---
+mysql_server_id: 109
+mysql_is_master: false
+mysql_region: london

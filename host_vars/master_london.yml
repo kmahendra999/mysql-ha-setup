@@ -1,0 +1,5 @@
+---
+mysql_server_id: 107
+mysql_is_master: true
+mysql_region: london
+mysql_auto_increment_offset: 3

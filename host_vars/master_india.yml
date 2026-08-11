@@ -1,0 +1,5 @@
+---
+mysql_server_id: 101
+mysql_is_master: true
+mysql_region: india
+mysql_auto_increment_offset: 1

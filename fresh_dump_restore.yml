@@ -1,0 +1,87 @@
+---
+# Logical backup from master.india with --set-gtid-purged=ON, restore on master.us, master.london,
+# and all slaves, then reconfigure replication (regional SOURCE_HOST per site + MM ring on masters).
+#
+#   cd ~/mysql-ha-ansible && ./scripts/run-playbook.sh fresh_dump_restore.yml
+#
+# Destructive: overwrites data on every MySQL host except master.india.
+
+- name: "Fresh dump — mysqldump on master.india"
+  hosts: master_india
+  gather_facts: false
+  become: true
+  vars:
+    mysql_fresh_dump_remote: /tmp/fresh_dump.sql
+    mysql_fresh_dump_local: "{{ playbook_dir }}/files/fresh_dump.sql"
+  tasks:
+    - name: Ensure local files directory exists on controller
+      ansible.builtin.file:
+        path: "{{ mysql_fresh_dump_local | dirname }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Dump all databases (single-transaction + GTID purged, as requested)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysqldump --defaults-extra-file=/root/.my.cnf \
+          --all-databases \
+          --single-transaction \
+          --set-gtid-purged=ON \
+          > {{ mysql_fresh_dump_remote }}
+      args:
+        executable: /bin/bash
+
+    - name: Fetch dump to Ansible controller
+      ansible.builtin.fetch:
+        src: "{{ mysql_fresh_dump_remote }}"
+        dest: "{{ mysql_fresh_dump_local }}"
+        flat: true
+
+- name: "Push dump + reset GTIDs + restore (all MySQL except master.india)"
+  hosts: "mysql:!master_india"
+  gather_facts: false
+  become: true
+  vars:
+    mysql_fresh_dump_remote: /tmp/fresh_dump.sql
+    mysql_fresh_dump_local: "{{ playbook_dir }}/files/fresh_dump.sql"
+  tasks:
+    - name: Copy dump to host
+      ansible.builtin.copy:
+        src: "{{ mysql_fresh_dump_local }}"
+        dest: "{{ mysql_fresh_dump_remote }}"
+        mode: "0600"
+
+    - name: Stop replica, reset replica metadata, clear GTID/binlog state before import
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysql --defaults-extra-file=/root/.my.cnf -e "STOP REPLICA;" 2>/dev/null || true
+        mysql --defaults-extra-file=/root/.my.cnf -e "RESET REPLICA ALL;" 2>/dev/null || true
+        mysql --defaults-extra-file=/root/.my.cnf -e "SET GLOBAL super_read_only=0; SET GLOBAL read_only=0;"
+        mysql --defaults-extra-file=/root/.my.cnf -e "RESET BINARY LOGS AND GTIDS;" 2>/dev/null \
+          || mysql --defaults-extra-file=/root/.my.cnf -e "RESET MASTER;"
+      args:
+        executable: /bin/bash
+
+    - name: Import dump
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysql --defaults-extra-file=/root/.my.cnf < {{ mysql_fresh_dump_remote }}
+      args:
+        executable: /bin/bash
+
+    - name: Re-enable super_read_only on replicas
+      ansible.builtin.shell: |
+        mysql --defaults-extra-file=/root/.my.cnf -e "SET GLOBAL read_only=1; SET GLOBAL super_read_only=1;"
+      args:
+        executable: /bin/bash
+      when: inventory_hostname in groups['mysql_slaves']
+
+- name: "Replication — regional slaves + ring masters (repl user, CHANGE SOURCE, START REPLICA)"
+  hosts: mysql
+  gather_facts: false
+  become: true
+  roles:
+    - mysql_ha_replication

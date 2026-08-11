@@ -1,0 +1,7 @@
+---
+proxysql_region: london
+proxysql_original_master_hostname: gmh-frk-mysql1.ha
+proxysql_mysql_master: gmh-frk-mysql1.ha
+proxysql_mysql_slaves:
+  - gmh-frk-mysql2.ha
+  - gmh-frk-mysql3.ha

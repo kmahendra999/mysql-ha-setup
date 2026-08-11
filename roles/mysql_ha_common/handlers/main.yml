@@ -1,0 +1,10 @@
+---
+- name: Reload AppArmor MySQL profile
+  ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/usr.sbin.mysqld
+  failed_when: false
+  changed_when: true
+
+- name: Restart mysql
+  ansible.builtin.systemd:
+    name: mysql
+    state: restarted

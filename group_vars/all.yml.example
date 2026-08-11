@@ -1,0 +1,59 @@
+# Copy to all.yml (or merge into group_vars/all.yml) and adjust secrets.
+# Prefer ansible-vault for passwords in production.
+
+---
+# --- MySQL install (step 3) ---
+mysql_bundle_url: "https://downloads.mysql.com/archives/get/p/23/file/mysql-server_8.0.33-1ubuntu22.04_amd64.deb-bundle.tar"
+mysql_bundle_dir: "/tmp/mysql-8.0.33-deb-bundle"
+
+# Database files (override if you use a dedicated volume, e.g. /data/mysql)
+mysql_datadir: /data/mysql
+
+mysql_root_password: "ChangeMeRoot!"  # or your real root password (must match every node)
+
+# Replication / app users (steps 7–8, 12–14)
+mysql_repl_user: repl
+mysql_repl_password: "Repl@123"
+
+mysql_app_user: appuser
+mysql_app_password: "App@123"
+
+mysql_root_proxysql_password: "ProxyRoot@123"
+
+mysql_monitor_user: monitor
+mysql_monitor_password: "Monitor@123"
+
+# ProxySQL admin (steps 10–11)
+proxysql_admin_user: admin
+proxysql_admin_password: admin
+
+# ProxySQL forwards MySQL traffic on this port (6033 is the package default if unset in runtime config)
+proxysql_mysql_listen_port: 3306
+
+# Step 6 — only for first bootstrap (destructive if data already exists)
+mysql_allow_seed_restore: false
+mysql_dump_remote_path: /tmp/dump.sql
+
+# Logical dump path on control node (site.yml sets playbook_dir/files/dump.sql)
+
+# Ring master-master: use DNS names (same as inventory ansible_host for each regional mysql1).
+mysql_mm_upstream:
+  master_india: gmh-frk-mysql1.ha
+  master_us: gmh-hyd-mysql1.ha
+  master_london: gmh-us-mysql1.ha
+
+# Regional master DNS names for replica CHANGE REPLICATION SOURCE (step 7)
+mysql_region_masters:
+  india: gmh-hyd-mysql1.ha
+  us: gmh-us-mysql1.ha
+  london: gmh-frk-mysql1.ha
+
+# false = cluster nodes are reached only via DNS (gmh-*.ha); no Ansible-managed IP block in /etc/hosts.
+# true = write the historical ANSIBLE MANAGED MYSQL HA CLUSTER block (IPs + names).
+cluster_manage_etc_hosts_block: false
+
+# true = each node gets one /etc/hosts line: its LAN IP + its ansible_host (fixes ping to self by FQDN when DNS omits hairpin).
+cluster_etc_hosts_self_alias: true
+
+# System hostname (hostnamectl) default = inventory ansible_host. Override per host:
+# cluster_shell_hostname: my-node

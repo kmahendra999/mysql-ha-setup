@@ -1,0 +1,7 @@
+# MySQL deb bundle is downloaded onto the control node at runtime (large binary)
+files/mysql-server_*_amd64.deb-bundle.tar
+# Step 6 seed dump fetched from master.india (large)
+files/dump.sql
+
+# Installed by scripts/install-community-mysql-collection.sh (re-fetch with the script)
+collections/ansible_collections/

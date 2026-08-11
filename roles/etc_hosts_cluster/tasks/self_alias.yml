@@ -1,0 +1,41 @@
+---
+# When cluster DNS does not resolve a host's own ansible_host back to a local address (hairpin),
+# ping/mysql to self by FQDN fails. Add one /etc/hosts line: <this host's LAN IPv4> <ansible_host>.
+# Uses the same LAN selection rules as cluster_host_ip.j2 (optional cluster_host_ipv4 in host_vars).
+# Removed automatically when cluster_manage_etc_hosts_block is true (full block lists every node).
+
+- name: Remove managed self-alias block (disabled, or superseded by full cluster /etc/hosts)
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED CLUSTER SELF ALIAS"
+    block: ""
+    state: absent
+  when: >-
+    (not (cluster_etc_hosts_self_alias | default(true) | bool))
+    or (cluster_manage_etc_hosts_block | default(false) | bool)
+
+- name: Apply self-alias (FQDN → this machine's LAN IP)
+  when:
+    - cluster_etc_hosts_self_alias | default(true) | bool
+    - not (cluster_manage_etc_hosts_block | default(false) | bool)
+    - ansible_host is defined
+    - (ansible_host | string | trim | length) > 0
+  block:
+    - name: Pick local LAN IPv4 for ansible_host on this node
+      ansible.builtin.set_fact:
+        cluster_self_hosts_ip: "{{ lookup('template', 'cluster_host_ip.j2', template_vars=dict(h=hostvars[inventory_hostname])) | trim }}"
+
+    - name: Require a usable IPv4 for self-alias
+      ansible.builtin.assert:
+        that:
+          - (cluster_self_hosts_ip | default('') | trim | length) > 0
+        fail_msg: >-
+          Cannot derive a LAN IPv4 on {{ inventory_hostname }} for ansible_host={{ ansible_host }}.
+          Set cluster_host_ipv4 in host_vars/{{ inventory_hostname }}.yml (cluster data-plane address).
+
+    - name: Ensure this host resolves its own ansible_host locally
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED CLUSTER SELF ALIAS"
+        block: "{{ cluster_self_hosts_ip }}\t{{ ansible_host }}"
+        insertafter: EOF

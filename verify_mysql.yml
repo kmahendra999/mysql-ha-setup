@@ -1,0 +1,57 @@
+---
+# Read-only: show MySQL / MariaDB / ProxySQL-related packages and mysql.service on every host.
+#
+#   ./scripts/run-playbook.sh verify_mysql.yml
+#
+# Then remove cluster stack (same logic as uninstall role; no-op if nothing installed):
+#
+#   ./scripts/run-playbook.sh uninstall.yml
+#
+# Optional: fail the play if any host has MySQL-related packages (CI / gate):
+#
+#   ./scripts/run-playbook.sh verify_mysql.yml -e mysql_verify_require_clean=true
+
+- name: Verify MySQL-related packages and mysql.service on all nodes
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: List installed dpkg packages (mysql, mariadb, proxysql)
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        dpkg-query -W -f='${Package}\n' 2>/dev/null |
+        grep -iE '^(mysql|mariadb|proxysql)' || true
+      args:
+        executable: /bin/bash
+      register: mysql_verify_pkgs
+      changed_when: false
+
+    - name: Build per-host verification summary
+      ansible.builtin.set_fact:
+        mysql_verify_summary:
+          packages: "{{ mysql_verify_pkgs.stdout_lines | reject('equalto', '') | list }}"
+          mysql_service_state: >-
+            {{
+              ansible_facts.services['mysql.service'].state | default('unknown')
+              if 'mysql.service' in ansible_facts.services
+              else 'no unit'
+            }}
+
+    - name: Show verification result for this host
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          mysql_related_packages: "{{ mysql_verify_summary.packages }}"
+          mysql_service: "{{ mysql_verify_summary.mysql_service_state }}"
+
+    - name: Require no MySQL-related packages when mysql_verify_require_clean is true
+      ansible.builtin.assert:
+        that:
+          - mysql_verify_summary.packages | length == 0
+        fail_msg: >-
+          {{ inventory_hostname }} still has packages: {{ mysql_verify_summary.packages | join(', ') }}.
+          Run ./scripts/run-playbook.sh uninstall.yml (and optionally purge data) first.
+      when: mysql_verify_require_clean | default(false) | bool

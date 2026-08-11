@@ -1,0 +1,18 @@
+{#- Fallback only when ansible_host DNS resolution on the controller did not yield an IPv4. Picks a stable LAN address from facts (excludes Tailscale 100.x / docker0). Override anytime with host_var cluster_host_ipv4. -#}
+{%- set hv = h -%}
+{%- if hv.cluster_host_ipv4 is defined and (hv.cluster_host_ipv4 | trim | length) > 0 -%}
+{{- hv.cluster_host_ipv4 | trim -}}
+{%- else -%}
+{%- set addrs = hv.ansible_all_ipv4_addresses | default([]) -%}
+{%- set filtered = addrs | reject('match', '^127\\.') | reject('match', '^100\\.') | reject('match', '^172\\.17\\.') | list -%}
+{%- set defip = hv.ansible_default_ipv4.address | default('') -%}
+{%- if filtered | length > 0 -%}
+{%- if defip | length > 0 and defip in filtered -%}
+{{- defip -}}
+{%- else -%}
+{{- filtered | sort | first -}}
+{%- endif -%}
+{%- elif defip | length > 0 -%}
+{{- defip -}}
+{%- endif -%}
+{%- endif -%}

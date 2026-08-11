@@ -1,0 +1,80 @@
+---
+# Last resort: align root@localhost when debconf password is wrong (e.g. --initialize-insecure + no ALTER yet).
+- name: Stop MySQL for skip-grant-tables password reset
+  ansible.builtin.systemd:
+    name: mysql
+    state: stopped
+
+- name: Start temporary mysqld (skip-grant-tables, alternate socket)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    rm -f /tmp/mysql-ansible-sg.sock /tmp/mysql-ansible-sg.pid
+    # Replica mysqld.cnf often sets super_read_only=ON; that blocks ALTER USER even with --skip-grant-tables.
+    nohup /usr/sbin/mysqld --user=mysql \
+      --skip-grant-tables --skip-networking --skip-replica-start \
+      --read-only=OFF --super-read-only=OFF \
+      --datadir={{ mysql_datadir }} \
+      --socket=/tmp/mysql-ansible-sg.sock \
+      --pid-file=/tmp/mysql-ansible-sg.pid \
+      --log-error=/tmp/mysql-ansible-sg.err </dev/null >/dev/null 2>&1 &
+    for i in $(seq 1 45); do
+      if mysql --no-defaults --protocol=SOCKET -S /tmp/mysql-ansible-sg.sock -uroot -e "SELECT 1" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 1
+    done
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Skip-grant password reset (core steps + always cleanup)
+  block:
+    - name: Stage skip-grant SQL (password from group_vars)
+      ansible.builtin.template:
+        src: skip_grant_root.sql.j2
+        dest: /tmp/mysql_ansible_skip_grant.sql
+        mode: "0600"
+      no_log: true
+
+    - name: Set root@localhost password while grants are skipped
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysql --no-defaults --protocol=SOCKET -S /tmp/mysql-ansible-sg.sock -uroot < /tmp/mysql_ansible_skip_grant.sql
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Remove skip-grant SQL file
+      ansible.builtin.file:
+        path: /tmp/mysql_ansible_skip_grant.sql
+        state: absent
+
+  always:
+    - name: Stop temporary mysqld
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysqladmin --no-defaults --protocol=SOCKET -S /tmp/mysql-ansible-sg.sock -uroot shutdown 2>/dev/null || true
+        for i in $(seq 1 15); do
+          if ! pgrep -f 'mysqld.*mysql-ansible-sg\.sock' >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        if [ -f /tmp/mysql-ansible-sg.pid ]; then
+          kill "$(cat /tmp/mysql-ansible-sg.pid)" 2>/dev/null || true
+        fi
+        sleep 1
+        pkill -9 -f 'mysqld.*mysql-ansible-sg\.sock' 2>/dev/null || true
+        rm -f /tmp/mysql-ansible-sg.sock /tmp/mysql-ansible-sg.pid
+      args:
+        executable: /bin/bash
+      failed_when: false
+      changed_when: true
+
+    - name: Start MySQL normally
+      ansible.builtin.systemd:
+        name: mysql
+        state: started
+        enabled: true

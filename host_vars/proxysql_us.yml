@@ -1,0 +1,7 @@
+---
+proxysql_region: us
+proxysql_original_master_hostname: gmh-us-mysql1.ha
+proxysql_mysql_master: gmh-us-mysql1.ha
+proxysql_mysql_slaves:
+  - gmh-us-mysql2.ha
+  - gmh-us-mysql3.ha

@@ -1,0 +1,86 @@
+#!/bin/bash
+# {{ ansible_managed }} — step 15 (matches written procedure; MySQL 8.0.33 accepts STOP SLAVE / RESET SLAVE ALL)
+
+MYSQL_USER="{{ mysql_monitor_user }}"
+MYSQL_PASS="{{ mysql_monitor_password }}"
+MYSQL_PORT=3306
+
+PROXYSQL_ADMIN="{{ proxysql_admin_user }}"
+PROXYSQL_PASS="{{ proxysql_admin_password }}"
+PROXYSQL_HOST="127.0.0.1"
+PROXYSQL_PORT=6032
+
+WRITER_HG=10
+READER_HG=20
+
+REGION="{{ proxysql_region }}"
+ORIGINAL_MASTER="{{ proxysql_original_master_hostname }}"
+
+CURRENT_MASTER=$(mysql -u$PROXYSQL_ADMIN -p$PROXYSQL_PASS -h$PROXYSQL_HOST -P$PROXYSQL_PORT -Nse \
+"SELECT hostname FROM mysql_servers WHERE hostgroup_id=$WRITER_HG LIMIT 1")
+
+mysql -u$MYSQL_USER -p$MYSQL_PASS -h$ORIGINAL_MASTER -P$MYSQL_PORT -e "select 1" >/dev/null 2>&1
+MASTER_STATUS=$?
+
+if [ $MASTER_STATUS -eq 0 ] && [ "$CURRENT_MASTER" != "$ORIGINAL_MASTER" ]; then
+
+echo "Original master is back. Performing failback."
+
+mysql -u$MYSQL_USER -p$MYSQL_PASS -h$ORIGINAL_MASTER -P$MYSQL_PORT -e "
+SET GLOBAL read_only=0;
+"
+
+mysql -u$PROXYSQL_ADMIN -p$PROXYSQL_PASS -h$PROXYSQL_HOST -P$PROXYSQL_PORT <<EOF
+UPDATE mysql_servers SET hostgroup_id=$READER_HG WHERE hostname='$CURRENT_MASTER';
+UPDATE mysql_servers SET hostgroup_id=$WRITER_HG WHERE hostname='$ORIGINAL_MASTER';
+
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+EOF
+
+echo "Failback completed"
+exit 0
+fi
+
+# Any host currently in the writer hostgroup — if it answers, we are healthy (covers post-failover mysql2/mysql3).
+WRITER_NOW=$(mysql -u$PROXYSQL_ADMIN -p$PROXYSQL_PASS -h$PROXYSQL_HOST -P$PROXYSQL_PORT -Nse \
+"SELECT hostname FROM mysql_servers WHERE hostgroup_id=$WRITER_HG LIMIT 1")
+
+if [ -n "$WRITER_NOW" ]; then
+  mysql -u$MYSQL_USER -p$MYSQL_PASS -h"$WRITER_NOW" -P$MYSQL_PORT -e "select 1" >/dev/null 2>&1
+  if [ $? -eq 0 ]; then
+    echo "Master alive"
+    exit 0
+  fi
+fi
+
+echo "Master down, searching replica ($REGION)"
+
+SLAVE=$(mysql -u$PROXYSQL_ADMIN -p$PROXYSQL_PASS -h$PROXYSQL_HOST -P$PROXYSQL_PORT -Nse \
+"SELECT hostname FROM mysql_servers WHERE hostgroup_id=$READER_HG AND hostname IN ('{{ proxysql_mysql_slaves | join("','") }}') ORDER BY hostname LIMIT 1")
+
+if [ -z "$SLAVE" ]; then
+ echo "No slave found in region"
+ exit 1
+fi
+
+echo "Promoting $SLAVE"
+
+if ! mysql -u$MYSQL_USER -p$MYSQL_PASS -h$SLAVE -P$MYSQL_PORT -e "
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL read_only=0;
+"; then
+  echo "Promotion commands failed on $SLAVE"
+  exit 1
+fi
+
+mysql -u$PROXYSQL_ADMIN -p$PROXYSQL_PASS -h$PROXYSQL_HOST -P$PROXYSQL_PORT <<EOF
+UPDATE mysql_servers SET hostgroup_id=$READER_HG WHERE hostgroup_id=$WRITER_HG;
+UPDATE mysql_servers SET hostgroup_id=$WRITER_HG WHERE hostname='$SLAVE';
+
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+EOF
+
+echo "Failover completed"

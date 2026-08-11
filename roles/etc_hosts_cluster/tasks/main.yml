@@ -1,0 +1,32 @@
+---
+# Step 1 — system hostname aligns with inventory ansible_host (gmh-*.ha). Optional: write a managed
+# /etc/hosts block (IPs) when cluster_manage_etc_hosts_block is true; default false = DNS only.
+- name: Resolve persistent system hostname
+  ansible.builtin.set_fact:
+    cluster_shell_hostname_effective: "{{ cluster_shell_hostname | default(ansible_host | default(inventory_hostname | replace('_', '-'))) }}"
+
+- name: Set persistent system hostname
+  ansible.builtin.hostname:
+    name: "{{ cluster_shell_hostname_effective }}"
+
+- name: Align Debian/Ubuntu 127.0.1.1 entry with static hostname
+  ansible.builtin.replace:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s+.*$'
+    replace: "127.0.1.1\t{{ cluster_shell_hostname_effective }}"
+  when: ansible_os_family == 'Debian'
+
+- name: Remove old managed block from /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED MYSQL HA CLUSTER"
+    block: ""
+    state: absent
+
+# import_tasks + when is reliable; a block: + when: on some Ansible versions still evaluated inner loops incorrectly.
+- name: Optionally add cluster IP lines to /etc/hosts (only if cluster_manage_etc_hosts_block)
+  ansible.builtin.import_tasks: optional_cluster_hosts_block.yml
+  when: cluster_manage_etc_hosts_block | default(false) | bool
+
+- name: Optional self FQDN → local LAN IP (when not using full cluster /etc/hosts block)
+  ansible.builtin.import_tasks: self_alias.yml
