@@ -1,0 +1,128 @@
+---
+- name: Refuse datadir purge without explicit confirmation
+  ansible.builtin.assert:
+    that:
+      - cluster_uninstall_confirm | default('') == 'yes'
+    fail_msg: >-
+      cluster_purge_data=true will delete MySQL data under {{ mysql_datadir }} and ProxySQL under /var/lib/proxysql.
+      Re-run with -e cluster_uninstall_confirm=yes
+  when: cluster_purge_data | bool
+
+- name: Stop and disable MySQL (mysql group)
+  ansible.builtin.systemd:
+    name: mysql
+    state: stopped
+    enabled: false
+  when: inventory_hostname in groups['mysql']
+  failed_when: false
+
+- name: Stop and disable ProxySQL (proxysql group)
+  ansible.builtin.systemd:
+    name: proxysql
+    state: stopped
+    enabled: false
+  when: inventory_hostname in groups['proxysql']
+  failed_when: false
+
+# --- ProxySQL nodes ---
+- name: List installed packages matching mysql (for purge on ProxySQL hosts)
+  ansible.builtin.shell: set -o pipefail && dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^(mysql|proxysql)' || true
+  args:
+    executable: /bin/bash
+  register: cluster_pkg_list_proxy
+  changed_when: false
+  when: inventory_hostname in groups['proxysql']
+
+- name: Purge ProxySQL and MySQL client packages (proxysql hosts)
+  ansible.builtin.apt:
+    name: "{{ cluster_pkg_list_proxy.stdout_lines | reject('equalto', '') | list }}"
+    state: absent
+    purge: true
+    autoremove: true
+  when:
+    - inventory_hostname in groups['proxysql']
+    - cluster_pkg_list_proxy.stdout_lines | length > 0
+
+- name: Remove ProxySQL apt source list
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/proxysql.list
+    state: absent
+  when: inventory_hostname in groups['proxysql']
+
+- name: Remove ProxySQL signing key (optional)
+  ansible.builtin.file:
+    path: /usr/share/keyrings/proxysql.asc
+    state: absent
+  when: inventory_hostname in groups['proxysql']
+
+- name: Remove ProxySQL-deployed files (proxysql hosts)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /root/.proxysql_admin.my.cnf
+    - /tmp/proxysql_cluster.sql
+    - /usr/local/bin/proxysql_local_failover.sh
+  when: inventory_hostname in groups['proxysql']
+
+# --- MySQL nodes ---
+- name: List installed packages matching mysql (mysql hosts)
+  ansible.builtin.shell: set -o pipefail && dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^mysql' || true
+  args:
+    executable: /bin/bash
+  register: cluster_pkg_list_mysql
+  changed_when: false
+  when: inventory_hostname in groups['mysql']
+
+- name: Purge MySQL packages (mysql hosts)
+  ansible.builtin.apt:
+    name: "{{ cluster_pkg_list_mysql.stdout_lines | reject('equalto', '') | list }}"
+    state: absent
+    purge: true
+    autoremove: true
+  when:
+    - inventory_hostname in groups['mysql']
+    - cluster_pkg_list_mysql.stdout_lines | length > 0
+
+- name: Remove Ansible-managed MySQL config and root client file (mysql hosts)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/mysql/mysql.conf.d/mysqld.cnf
+    - /root/.my.cnf
+  when: inventory_hostname in groups['mysql']
+
+- name: Remove MySQL bundle extract directory (mysql hosts)
+  ansible.builtin.file:
+    path: "{{ mysql_bundle_dir }}"
+    state: absent
+  when: inventory_hostname in groups['mysql']
+
+- name: Remove remote seed dump if present (mysql hosts)
+  ansible.builtin.file:
+    path: "{{ mysql_dump_remote_path }}"
+    state: absent
+  when: inventory_hostname in groups['mysql']
+
+# --- Optional full data wipe ---
+- name: Remove MySQL datadir (cluster_purge_data)
+  ansible.builtin.file:
+    path: "{{ mysql_datadir }}"
+    state: absent
+  when:
+    - cluster_purge_data | bool
+    - inventory_hostname in groups['mysql']
+
+- name: Remove ProxySQL datadir (cluster_purge_data)
+  ansible.builtin.file:
+    path: /var/lib/proxysql
+    state: absent
+  when:
+    - cluster_purge_data | bool
+    - inventory_hostname in groups['proxysql']
+
+- name: Refresh apt cache after removals
+  ansible.builtin.apt:
+    update_cache: true
+  when: inventory_hostname in groups['mysql'] or inventory_hostname in groups['proxysql']

@@ -1,0 +1,193 @@
+---
+# Steps 9–15 — ProxySQL install, client, admin SQL, scheduler, failover script
+#
+- name: Optional /etc/hosts self-alias for ansible_host (DNS hairpin)
+  ansible.builtin.include_role:
+    name: etc_hosts_cluster
+    tasks_from: self_alias.yml
+
+# When managing /etc/hosts IPs, gather facts for all nodes before that role runs (proxysql-only tag).
+
+- name: Gather facts from every DB and router host (for optional /etc/hosts IP block)
+  ansible.builtin.setup:
+  delegate_to: "{{ item }}"
+  delegate_facts: true
+  loop: "{{ (groups['mysql'] | default([])) | union(groups['proxysql'] | default([])) | list | sort }}"
+  run_once: true
+  when: cluster_manage_etc_hosts_block | default(false)
+
+- name: Ensure /etc/hosts before ProxySQL when cluster_manage_etc_hosts_block is enabled
+  ansible.builtin.include_role:
+    name: etc_hosts_cluster
+  when: cluster_manage_etc_hosts_block | default(false)
+
+- name: Install prerequisites for ProxySQL repo (step 9)
+  ansible.builtin.apt:
+    name:
+      - wget
+      - gnupg
+      - lsb-release
+      - ca-certificates
+    state: present
+    update_cache: true
+
+- name: Install ProxySQL apt signing key (modern keyring; replaces apt-key)
+  ansible.builtin.get_url:
+    url: https://repo.proxysql.com/ProxySQL/proxysql-2.5.x/repo_pub_key
+    dest: /usr/share/keyrings/proxysql.asc
+    mode: "0644"
+
+- name: Add ProxySQL apt repository (step 9)
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/proxysql.asc] https://repo.proxysql.com/ProxySQL/proxysql-2.5.x/{{ ansible_distribution_release | lower }} ./"
+    state: present
+    filename: proxysql
+
+- name: Install ProxySQL (step 9)
+  ansible.builtin.apt:
+    name: proxysql
+    state: present
+    update_cache: true
+
+# Debian/Ubuntu package ships mysql_variables.interfaces (libconfig may use spaces: interfaces = "...").
+# The on-disk SQLite DB (/var/lib/proxysql/proxysql.db) also stores mysql-interfaces; if it still says
+# 6033, the daemon keeps listening on 6033 even when proxysql.cnf shows 3306 — reconcile below.
+- name: Align mysql_variables interfaces= in proxysql.cnf with proxysql_mysql_listen_port
+  ansible.builtin.replace:
+    path: /etc/proxysql.cnf
+    regexp: '^(\s*)interfaces\s*[:=]\s*"[^"]*"'
+    replace: '\1interfaces="0.0.0.0:{{ proxysql_mysql_listen_port | default(3306) }}"'
+    backup: true
+  register: proxysql_cnf_interfaces
+
+- name: Align top-level mysql-interfaces= in proxysql.cnf if present
+  ansible.builtin.replace:
+    path: /etc/proxysql.cnf
+    regexp: '^(\s*)mysql-interfaces\s*[:=]\s*"[^"]*"'
+    replace: '\1mysql-interfaces="0.0.0.0:{{ proxysql_mysql_listen_port | default(3306) }}"'
+    backup: true
+  register: proxysql_cnf_mysql_interfaces
+
+- name: Enable and start or restart ProxySQL after proxysql.cnf listen port change
+  ansible.builtin.systemd:
+    name: proxysql
+    enabled: true
+    state: "{{ 'restarted' if proxysql_cnf_interfaces.changed or proxysql_cnf_mysql_interfaces.changed else 'started' }}"
+
+- name: Install MySQL client and sqlite3 for ProxySQL admin / disk maintenance (step 10)
+  ansible.builtin.apt:
+    name:
+      - mysql-client-core-8.0
+      - sqlite3
+    state: present
+
+- name: Deploy ProxySQL admin client credentials
+  ansible.builtin.template:
+    src: proxysql_admin.my.cnf.j2
+    dest: /root/.proxysql_admin.my.cnf
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Wait for ProxySQL admin port
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6032
+    timeout: 60
+
+- name: Install local failover script (step 15)
+  ansible.builtin.template:
+    src: proxysql_local_failover.sh.j2
+    dest: /usr/local/bin/proxysql_local_failover.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Push ProxySQL configuration SQL (steps 11–14 + scheduler)
+  ansible.builtin.template:
+    src: proxysql_cluster.sql.j2
+    dest: /tmp/proxysql_cluster.sql
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Apply ProxySQL configuration
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mysql --defaults-extra-file=/root/.proxysql_admin.my.cnf < /tmp/proxysql_cluster.sql
+  args:
+    executable: /bin/bash
+  register: proxysql_sql_apply
+  changed_when: true
+
+- name: Restart ProxySQL so mysql-interfaces takes effect (step 10)
+  ansible.builtin.systemd:
+    name: proxysql
+    state: restarted
+
+- name: Wait for ProxySQL admin after mysql-interfaces restart
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6032
+    timeout: 60
+
+- name: Read mysql-interfaces from ProxySQL admin (runtime)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mysql --defaults-extra-file=/root/.proxysql_admin.my.cnf -Nse \
+      "SELECT variable_value FROM global_variables WHERE variable_name='mysql-interfaces';"
+  args:
+    executable: /bin/bash
+  register: proxysql_mysql_iface_runtime
+  changed_when: false
+
+- name: Set expected mysql-interfaces string (cnf + SQLite must match for bind port)
+  ansible.builtin.set_fact:
+    proxysql_mysql_expected_iface: "0.0.0.0:{{ proxysql_mysql_listen_port | default(3306) }}"
+
+# Admin UPDATE + SAVE can leave proxysql.db at 6033 while proxysql.cnf is 3306; listener follows SQLite on boot.
+- name: Reconcile mysql-interfaces inside proxysql.db when it still mismatches desired port
+  when: (proxysql_mysql_iface_runtime.stdout | trim) != proxysql_mysql_expected_iface
+  block:
+    - name: Stop ProxySQL before editing proxysql.db
+      ansible.builtin.systemd:
+        name: proxysql
+        state: stopped
+
+    - name: Set mysql-interfaces in proxysql.db (SQLite)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        sqlite3 /var/lib/proxysql/proxysql.db \
+          "UPDATE global_variables SET variable_value='{{ proxysql_mysql_expected_iface }}' WHERE variable_name='mysql-interfaces';"
+      args:
+        executable: /bin/bash
+      register: proxysql_sqlite_iface_update
+      changed_when: true
+
+    - name: Verify mysql-interfaces in proxysql.db
+      ansible.builtin.shell: |
+        set -euo pipefail
+        sqlite3 -noheader /var/lib/proxysql/proxysql.db \
+          "SELECT variable_value FROM global_variables WHERE variable_name='mysql-interfaces';"
+      args:
+        executable: /bin/bash
+      register: proxysql_sqlite_iface_verify
+      changed_when: false
+      failed_when: (proxysql_sqlite_iface_verify.stdout | trim) != proxysql_mysql_expected_iface
+
+    - name: Start ProxySQL after proxysql.db interface fix
+      ansible.builtin.systemd:
+        name: proxysql
+        state: started
+
+    - name: Wait for ProxySQL admin after SQLite reconcile
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 6032
+        timeout: 60
+
+    - name: Wait for ProxySQL MySQL listener (app port)
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ proxysql_mysql_listen_port | default(3306) }}"
+        timeout: 60

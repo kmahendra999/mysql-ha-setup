@@ -1,0 +1,60 @@
+---
+# Copy from all.yml.example for documentation; tune secrets (prefer ansible-vault).
+
+mysql_bundle_url: "https://downloads.mysql.com/archives/get/p/23/file/mysql-server_8.0.33-1ubuntu22.04_amd64.deb-bundle.tar"
+mysql_bundle_tar_name: "mysql-server_8.0.33-1ubuntu22.04_amd64.deb-bundle.tar"
+mysql_bundle_dir: "/tmp/mysql-8.0.33-deb-bundle"
+mysql_bundle_tar: "{{ mysql_bundle_dir }}/{{ mysql_bundle_tar_name }}"
+# Cached on the Ansible control node, then copied to each MySQL host
+mysql_bundle_local_path: "{{ playbook_dir }}/files/{{ mysql_bundle_tar_name }}"
+
+# InnoDB / system tables live here (must match cluster_uninstall purge when using cluster_purge_data).
+mysql_datadir: /data/mysql
+
+# Must match root on each MySQL node (debconf + mysql_* modules).
+mysql_root_password: "DummyRootPassw0rd"
+
+mysql_repl_user: repl
+mysql_repl_password: "DummyReplPassw0rd"
+
+mysql_app_user: appuser
+mysql_app_password: "DummyAppPassw0rd"
+
+# Same value as mysql_root_password above (root reaching backends through ProxySQL).
+mysql_root_proxysql_password: "DummyRootPassw0rd"
+
+mysql_monitor_user: monitor
+mysql_monitor_password: "DummyMonitorPassw0rd"
+
+proxysql_admin_user: admin
+proxysql_admin_password: admin
+
+# Client-facing MySQL listener on ProxySQL (default 3306; avoids app clients hard-coding 6033)
+proxysql_mysql_listen_port: 3306
+
+# Step 6 — mysqldump on mysql_bootstrap_master (gmh-hyd-mysql1.ha) → restore on every MySQL node; true only for initial bootstrap (destructive).
+mysql_allow_seed_restore: false
+# Same as manual `> dump.sql` on each server before mysql < file
+mysql_dump_remote_path: /tmp/dump.sql
+
+# Master↔master ring (SOURCE_HOST must be the peer’s DNS name: gmh-*.ha).
+mysql_mm_upstream:
+  master_india: gmh-frk-mysql1.ha
+  master_us: gmh-hyd-mysql1.ha
+  master_london: gmh-us-mysql1.ha
+
+# Regional replicas use this writer hostname per region.
+mysql_region_masters:
+  india: gmh-hyd-mysql1.ha
+  us: gmh-us-mysql1.ha
+  london: gmh-frk-mysql1.ha
+
+# false = do not add cluster lines to /etc/hosts; nodes connect only via DNS (inventory ansible_host).
+cluster_manage_etc_hosts_block: false
+
+# true = on each node, add one /etc/hosts line mapping this host's ansible_host to its local LAN IP
+# (fixes ping/mysql to self by FQDN when DNS does not hairpin). Ignored when cluster_manage_etc_hosts_block is true.
+cluster_etc_hosts_self_alias: true
+
+# Optional: override system hostname / 127.0.1.1 (default = inventory ansible_host, e.g. gmh-hyd-mysql1.ha).
+# cluster_shell_hostname: custom-name

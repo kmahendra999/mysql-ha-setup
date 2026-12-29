@@ -1,0 +1,84 @@
+---
+# Step 6 — logical dump from first regional master (inventory: mysql_bootstrap_master = master.india),
+# then restore on every MySQL host (all slaves + other regions’ masters and slaves).
+#
+# Manual equivalent on master.india:
+#   mysqldump -u root -p \
+#     --all-databases \
+#     --single-transaction \
+#     --master-data=2 \
+#     --set-gtid-purged=ON \
+#     > dump.sql
+#
+# Before mysql < dump on each node we RESET GTID/binlog state; otherwise ERROR 3546
+# (GTID_PURGED overlaps @@GLOBAL.GTID_EXECUTED) on fresh instances that already enabled gtid_mode.
+
+- name: Ensure local seed dump directory exists on controller
+  ansible.builtin.file:
+    path: "{{ mysql_seed_dump_local | dirname }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  when: mysql_allow_seed_restore | bool
+
+- name: Dump all databases from bootstrap master (step 6 — same flags as mysqldump procedure)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mysqldump --defaults-extra-file=/root/.my.cnf \
+      --all-databases \
+      --single-transaction \
+      --master-data=2 \
+      --set-gtid-purged=ON \
+      > {{ mysql_dump_remote_path }}
+  args:
+    executable: /bin/bash
+  when: mysql_allow_seed_restore | bool
+  delegate_to: "{{ groups['mysql_bootstrap_master'][0] }}"
+  run_once: true
+
+- name: Fetch dump to Ansible controller
+  ansible.builtin.fetch:
+    src: "{{ mysql_dump_remote_path }}"
+    dest: "{{ mysql_seed_dump_local }}"
+    flat: true
+  when: mysql_allow_seed_restore | bool
+  delegate_to: "{{ groups['mysql_bootstrap_master'][0] }}"
+  run_once: true
+
+- name: Push dump to every MySQL node (master.india, all slaves, other regions)
+  ansible.builtin.copy:
+    src: "{{ mysql_seed_dump_local }}"
+    dest: "{{ mysql_dump_remote_path }}"
+    mode: "0600"
+  when: mysql_allow_seed_restore | bool
+
+- name: Reset replication and GTID state before import (fixes ERROR 3546 on GTID dump restore)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mysql --defaults-extra-file=/root/.my.cnf -e "STOP REPLICA;" 2>/dev/null || true
+    mysql --defaults-extra-file=/root/.my.cnf -e "RESET REPLICA ALL;" 2>/dev/null || true
+    mysql --defaults-extra-file=/root/.my.cnf -e "SET GLOBAL super_read_only=0; SET GLOBAL read_only=0;"
+    mysql --defaults-extra-file=/root/.my.cnf -e "RESET BINARY LOGS AND GTIDS;" 2>/dev/null \
+      || mysql --defaults-extra-file=/root/.my.cnf -e "RESET MASTER;"
+  args:
+    executable: /bin/bash
+  when: mysql_allow_seed_restore | bool
+
+- name: Restore dump on all MySQL nodes (step 6 — mysql < dump on each host)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mysql --defaults-extra-file=/root/.my.cnf < {{ mysql_dump_remote_path }}
+  args:
+    executable: /bin/bash
+  when: mysql_allow_seed_restore | bool
+
+- name: Re-enable super_read_only on replicas after seed (masters stay writable)
+  ansible.builtin.shell: |
+    mysql --defaults-extra-file=/root/.my.cnf -e "SET GLOBAL read_only=1; SET GLOBAL super_read_only=1;"
+  args:
+    executable: /bin/bash
+  when:
+    - mysql_allow_seed_restore | bool
+    - inventory_hostname in groups['mysql_slaves']

@@ -1,0 +1,121 @@
+---
+# Steps 7–8 — repl user on every node; regional slaves → mysql_region_masters[region] (DNS gmh-*.ha);
+# ring masters → mysql_mm_upstream. GTID + SOURCE_AUTO_POSITION.
+
+- name: Stop replica if already configured (slaves)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query: STOP REPLICA
+  when: inventory_hostname in groups['mysql_slaves']
+  ignore_errors: true
+
+- name: Allow DDL on slaves (mysqld.cnf sets super_read_only; required before CREATE USER)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET GLOBAL SUPER_READ_ONLY = 0
+      - SET GLOBAL READ_ONLY = 0
+  when: inventory_hostname in groups['mysql_slaves']
+
+# Clears mysql.slave_* / applier state so CHANGE REPLICATION SOURCE + START REPLICA does not hit ER 1872
+# ("Replica failed to initialize applier metadata structure from the repository") after restarts or repl changes.
+- name: Reset replica all on regional slaves (before CHANGE REPLICATION SOURCE)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query: RESET REPLICA ALL
+  when: inventory_hostname in groups['mysql_slaves']
+  ignore_errors: true
+
+# Account DDL must not go to the binary log: Ansible already runs the same statements on every
+# node. If it were logged on the regional master, replicas would replay it and hit ER_CANNOT_USER (1396).
+- name: Create replication user on all MySQL nodes (step 7 / 8)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET SESSION sql_log_bin = 0
+      - "CREATE USER IF NOT EXISTS '{{ mysql_repl_user }}'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_repl_password }}'"
+      - "ALTER USER '{{ mysql_repl_user }}'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_repl_password }}'"
+      - "GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_repl_user }}'@'%'"
+      - FLUSH PRIVILEGES
+      - SET SESSION sql_log_bin = 1
+
+# REPLICATION_SLAVE_ADMIN + SYSTEM_VARIABLES_ADMIN + RELOAD: required for proxysql_local_failover.sh
+# (STOP SLAVE / RESET SLAVE ALL / SET GLOBAL read_only) when using mysql_monitor_* credentials.
+# MySQL 8 returns ER_SPECIFIC_ACCESS_DENIED (RELOAD) on RESET SLAVE ALL without RELOAD.
+- name: Create monitor user on all MySQL nodes (step 14)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET SESSION sql_log_bin = 0
+      - "CREATE USER IF NOT EXISTS '{{ mysql_monitor_user }}'@'%' IDENTIFIED BY '{{ mysql_monitor_password }}'"
+      - "GRANT REPLICATION_SLAVE_ADMIN, SYSTEM_VARIABLES_ADMIN, RELOAD ON *.* TO '{{ mysql_monitor_user }}'@'%'"
+      - FLUSH PRIVILEGES
+      - SET SESSION sql_log_bin = 1
+
+- name: Configure regional slaves (step 7)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - "CHANGE REPLICATION SOURCE TO SOURCE_HOST='{{ mysql_region_masters[mysql_region] }}', SOURCE_USER='{{ mysql_repl_user }}', SOURCE_PASSWORD='{{ mysql_repl_password }}', SOURCE_AUTO_POSITION=1"
+      - START REPLICA
+  when: inventory_hostname in groups['mysql_slaves']
+
+- name: Stop replica on masters before ring setup (step 8)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query: STOP REPLICA
+  when: inventory_hostname in groups['mysql_masters']
+  ignore_errors: true
+
+- name: Reset replica all on regional masters (ring channel; avoids ER 1872 on START REPLICA)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query: RESET REPLICA ALL
+  when: inventory_hostname in groups['mysql_masters']
+  ignore_errors: true
+
+- name: Configure ring replication on regional masters (step 8)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - "CHANGE REPLICATION SOURCE TO SOURCE_HOST='{{ mysql_mm_upstream[inventory_hostname] }}', SOURCE_USER='{{ mysql_repl_user }}', SOURCE_PASSWORD='{{ mysql_repl_password }}', SOURCE_AUTO_POSITION=1"
+      - START REPLICA
+  when: inventory_hostname in groups['mysql_masters']
+
+# If IO is running but SQL stopped (e.g. 1396 before slave-skip-errors was active), this resumes apply after mysql tag + restart.
+- name: Ensure replica SQL thread is running on regional slaves
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query: START REPLICA SQL_THREAD
+  when: inventory_hostname in groups['mysql_slaves']
+  ignore_errors: true

@@ -1,0 +1,24 @@
+---
+# Remove MySQL (mysql group) and ProxySQL (proxysql group) from every inventory host.
+#
+# Packages only (keeps mysql_datadir from group_vars, e.g. /data/mysql, and /var/lib/proxysql):
+#   ./scripts/run-playbook.sh uninstall.yml
+#
+# Also delete database files (irreversible):
+#   ./scripts/run-playbook.sh uninstall.yml -e cluster_purge_data=true -e cluster_uninstall_confirm=yes
+#
+- name: Uninstall ProxySQL nodes
+  hosts: proxysql
+  become: true
+  gather_facts: true
+  roles:
+    - cluster_uninstall
+  tags: [uninstall]
+
+- name: Uninstall MySQL nodes
+  hosts: mysql
+  become: true
+  gather_facts: true
+  roles:
+    - cluster_uninstall
+  tags: [uninstall]

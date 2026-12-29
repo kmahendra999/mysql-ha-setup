@@ -1,0 +1,80 @@
+---
+# Full rollout matching your 16-step procedure (no Galera): /etc/hosts + hostname, server-id,
+# MySQL 8.0.33 bundle, master/slave mysqld.cnf (steps 4–5), optional seed (step 6), replication (7–8)
+# + monitor user (14), ProxySQL 9–15.
+#
+# Greenfield (first time, includes step 6 dump+restore on all DB nodes):
+#   ./scripts/greenfield.sh
+# Ongoing / no seed:
+#   ./scripts/run-playbook.sh site.yml
+#
+# Prereq: ansible-galaxy collection install -r collections/requirements.yml
+# Set inventory IPs in inventory/hosts.yml and secrets in group_vars/all.yml (vault recommended).
+
+- name: "Step 1 — /etc/hosts with IP ↔ hostname"
+  hosts: all
+  gather_facts: true
+  roles:
+    - etc_hosts_cluster
+  tags: [hosts]
+
+# Replication fails with errno 13117 if any two nodes share the same @@server_id.
+- name: "Step 0 — inventory: unique mysql_server_id on every MySQL host"
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - name: Require mysql_server_id in host_vars for each mysql inventory host
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].mysql_server_id is defined
+        fail_msg: >-
+          Host {{ item }} has no mysql_server_id in host_vars. Assign a unique integer 1–4294967294
+          per node (sample layout uses 101–109).
+      loop: "{{ groups['mysql'] }}"
+      loop_control:
+        label: "{{ item }}"
+
+    # Avoid map('extract', hostvars, …): it breaks when ~/.local has a pip Jinja2 newer than apt Ansible expects.
+    - name: Collect mysql_server_id from inventory (into a list)
+      ansible.builtin.set_fact:
+        _mysql_server_ids: "{{ _mysql_server_ids | default([]) + [hostvars[item].mysql_server_id | int] }}"
+      loop: "{{ groups['mysql'] }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Require cluster-wide uniqueness of mysql_server_id
+      ansible.builtin.assert:
+        that:
+          - _mysql_server_ids | length == (_mysql_server_ids | unique | length)
+        fail_msg: >-
+          Duplicate mysql_server_id in host_vars: {{ _mysql_server_ids | sort }}.
+          Each MySQL instance must have a distinct server-id for replication.
+  tags: [mysql, replication]
+
+- name: "Steps 2–5 — server-id + MySQL 8.0.33 + single mysqld.cnf template"
+  hosts: mysql
+  roles:
+    - mysql_ha_common
+    - mysql_ha_root
+  tags: [mysql]
+
+- name: "Step 6 — mysqldump from bootstrap master (inventory mysql_bootstrap_master) and restore on all MySQL nodes"
+  hosts: mysql
+  vars:
+    mysql_seed_dump_local: "{{ playbook_dir }}/files/dump.sql"
+  roles:
+    - mysql_ha_seed
+  tags: [mysql_seed]
+
+- name: "Steps 7–8 + monitor user (step 14) — replication"
+  hosts: mysql
+  roles:
+    - mysql_ha_replication
+  tags: [replication]
+
+- name: "Steps 9–15 — ProxySQL install, routing, monitor, scheduler, failover script"
+  hosts: proxysql
+  roles:
+    - proxysql_ha
+  tags: [proxysql]

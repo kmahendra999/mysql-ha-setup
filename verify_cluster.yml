@@ -1,0 +1,126 @@
+---
+# Read-only health checks: MySQL replication on all DB nodes + ProxySQL runtime_mysql_servers.
+#
+#   ansible-playbook verify_cluster.yml
+#   ./scripts/run-playbook.sh verify_cluster.yml
+#
+# Requires group_vars (passwords) and inventory like site.yml.
+# MySQL checks use community.mysql (needs python3-pymysql on DB nodes — installed by mysql_ha_common).
+# ProxySQL check uses the mysql CLI on each router (no PyMySQL there unless you add it).
+
+- name: Verify MySQL replication (every node is a replica — regional and/or ring)
+  hosts: mysql
+  gather_facts: false
+  tasks:
+    - name: SHOW REPLICA STATUS (via mysql_replication getreplica)
+      community.mysql.mysql_replication:
+        mode: getreplica
+        login_user: root
+        login_password: "{{ mysql_root_password }}"
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+        config_file: false
+      register: cluster_verify_replica
+
+    - name: Assert replication is configured
+      ansible.builtin.assert:
+        that:
+          - cluster_verify_replica.Is_Replica | default(false) | bool
+        fail_msg: >-
+          {{ inventory_hostname }}: not configured as a replica ({{ cluster_verify_replica.msg | default('no detail') }}).
+          Re-run site.yml --tags replication.
+
+    - name: Assert replica IO and SQL threads are running
+      ansible.builtin.assert:
+        that:
+          - (cluster_verify_replica.Replica_IO_Running | default('')) == 'Yes'
+          - (cluster_verify_replica.Replica_SQL_Running | default('')) == 'Yes'
+        fail_msg: >-
+          {{ inventory_hostname }}: IO={{ cluster_verify_replica.Replica_IO_Running | default('?') }},
+          SQL={{ cluster_verify_replica.Replica_SQL_Running | default('?') }},
+          Last_IO_Errno={{ cluster_verify_replica.Last_IO_Errno | default('') }},
+          Last_SQL_Errno={{ cluster_verify_replica.Last_SQL_Errno | default('') }}.
+
+    - name: SHOW MASTER STATUS (binary log) on regional masters only
+      community.mysql.mysql_replication:
+        mode: getprimary
+        login_user: root
+        login_password: "{{ mysql_root_password }}"
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+        config_file: false
+      register: cluster_verify_primary
+      when: mysql_is_master | bool
+
+    - name: Assert masters publish binary logs
+      ansible.builtin.assert:
+        that:
+          - cluster_verify_primary.Is_Primary | default(false) | bool
+        fail_msg: >-
+          {{ inventory_hostname }}: expected binary log (primary) role for regional master.
+      when: mysql_is_master | bool
+
+- name: Verify ProxySQL runtime backends
+  hosts: proxysql
+  gather_facts: false
+  tasks:
+    # Routers: no PyMySQL. Use mysql client (proxysql_ha installs mysql-client-core-8.0). Do not use
+    # MYSQL_PWD — many MySQL 8.0 builds ignore it; match proxysql_ha (--defaults-extra-file).
+    - name: Stage ephemeral ProxySQL admin defaults (same shape as proxysql_admin.my.cnf.j2)
+      ansible.builtin.copy:
+        dest: /root/.ansible_proxysql_verify.cnf
+        mode: "0600"
+        content: |
+          [client]
+          user={{ proxysql_admin_user }}
+          password={{ proxysql_admin_password }}
+          host=127.0.0.1
+          port=6032
+      no_log: true
+
+    - name: Query runtime_mysql_servers via local mysql client
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - --defaults-extra-file=/root/.ansible_proxysql_verify.cnf
+          - -NBe
+          - >-
+            SELECT hostgroup_id, hostname, port, status, weight
+            FROM runtime_mysql_servers ORDER BY hostgroup_id, hostname
+      register: cluster_verify_px_tsv
+      changed_when: false
+      failed_when: false
+
+    - name: Remove ephemeral ProxySQL admin defaults
+      ansible.builtin.file:
+        path: /root/.ansible_proxysql_verify.cnf
+        state: absent
+
+    - name: Fail with mysql stderr when admin query failed
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: mysql admin query failed (rc={{ cluster_verify_px_tsv.rc | default('?') }}).
+          Ensure site.yml --tags proxysql ran (mysql client + ProxySQL on 6032) and group_vars match runtime admin user/password.
+          Stderr: {{ cluster_verify_px_tsv.stderr | default('') | trim }}
+      when: cluster_verify_px_tsv.rc | default(0) != 0
+
+    - name: Display ProxySQL backends for this router (TSV columns hostgroup_id hostname port status weight)
+      ansible.builtin.debug:
+        msg: "{{ cluster_verify_px_tsv.stdout_lines | default([]) }}"
+
+    - name: Assert ProxySQL has backend rows loaded
+      ansible.builtin.assert:
+        that:
+          - (cluster_verify_px_tsv.stdout_lines | default([]) | length) > 0
+        fail_msg: "{{ inventory_hostname }}: runtime_mysql_servers empty or mysql admin failed on 127.0.0.1:6032."
+
+    - name: Assert each backend is not OFFLINE_HARD
+      ansible.builtin.assert:
+        that:
+          - cols | length >= 4
+          - (cols[3] | upper | trim) != 'OFFLINE_HARD'
+        fail_msg: >-
+          {{ inventory_hostname }}: backend {{ cols[1] | default('?') }} is OFFLINE_HARD (row: {{ item }}).
+      vars:
+        cols: "{{ item.split('\t') }}"
+      loop: "{{ cluster_verify_px_tsv.stdout_lines | default([]) }}"
+      loop_control:
+        label: "{{ (item.split('\t'))[1] | default('?') }}"

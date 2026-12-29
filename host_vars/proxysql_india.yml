@@ -1,0 +1,7 @@
+---
+proxysql_region: india
+proxysql_original_master_hostname: gmh-hyd-mysql1.ha
+proxysql_mysql_master: gmh-hyd-mysql1.ha
+proxysql_mysql_slaves:
+  - gmh-hyd-mysql2.ha
+  - gmh-hyd-mysql3.ha

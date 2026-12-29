@@ -1,0 +1,52 @@
+# {{ ansible_managed }} — per your master / slave my.cnf samples (Jinja fills server-id, report_host, auto_increment_offset)
+[mysqld]
+pid-file        = /var/run/mysqld/mysqld.pid
+socket          = /var/run/mysqld/mysqld.sock
+datadir         = {{ mysql_datadir }}
+log-error       = /var/log/mysql/error.log
+
+{% if mysql_is_master | bool %}
+server-id = {{ mysql_server_id }}
+gtid_mode=ON
+enforce-gtid-consistency=ON
+
+log_bin
+log_slave_updates=ON
+binlog_format=ROW
+
+master_info_repository=TABLE
+relay_log_info_repository=TABLE
+relay_log_recovery=ON
+
+auto_increment_increment=3
+{% if (mysql_auto_increment_offset | int) == 1 %}
+auto_increment_offset=1   # 1 for India
+{% elif (mysql_auto_increment_offset | int) == 2 %}
+auto_increment_offset=2   # 2 for US
+{% else %}
+auto_increment_offset=3   # 3 for London
+{% endif %}
+report_host={{ mysql_report_hostname }}
+report_port=3306
+slave-skip-errors = 1007,1396
+{% else %}
+server-id = {{ mysql_server_id }}
+report_host={{ mysql_report_hostname }}
+report_port=3306
+
+# Replication settings
+gtid_mode=ON
+enforce-gtid-consistency=ON
+log_bin
+log_slave_updates=ON
+binlog_format=ROW
+
+# Slave protection
+read_only=ON
+super_read_only=ON
+
+# Crash safe replication
+relay_log_recovery=ON
+master_info_repository=TABLE
+relay_log_info_repository=TABLE
+{% endif %}

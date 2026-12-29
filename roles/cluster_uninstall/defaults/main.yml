@@ -1,0 +1,6 @@
+---
+# Set cluster_purge_data=true to delete mysql_datadir and /var/lib/proxysql (irreversible).
+cluster_purge_data: false
+mysql_datadir: /var/lib/mysql
+# Required when cluster_purge_data is true (safety latch).
+cluster_uninstall_confirm: ""

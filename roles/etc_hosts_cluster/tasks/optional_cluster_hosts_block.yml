@@ -1,0 +1,101 @@
+---
+# Included only when cluster_manage_etc_hosts_block is true (import_tasks when= in main.yml).
+- name: Initialize map of inventory hostname -> IPv4 from ansible_host DNS
+  ansible.builtin.set_fact:
+    _cluster_dns_by_inv: {}
+
+- name: Resolve each inventory ansible_host (FQDN) to IPv4 on the Ansible controller
+  ansible.builtin.command:
+    argv:
+      - getent
+      - ahostsv4
+      - "{{ hostvars[item].ansible_host }}"
+  register: _cluster_dns_bulk
+  changed_when: false
+  failed_when: false
+  loop: "{{ groups['all'] | sort }}"
+  when:
+    - hostvars[item].ansible_host is defined
+    - (hostvars[item].cluster_host_ipv4 | default('') | trim | length) == 0
+    - hostvars[item].ansible_host | default('') | trim | length > 0
+    - not (hostvars[item].ansible_host | trim is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}$'))
+  delegate_to: localhost
+  run_once: true
+
+# Raw .results from a loop are special dicts; looping them directly can trigger "Invalid data passed to 'loop'".
+# Keep only successful getent rows (rc 0), then merge.
+- name: Collect successful getent ahostsv4 rows
+  ansible.builtin.set_fact:
+    _cluster_dns_ok_rows: >-
+      {{
+        (hostvars[ansible_play_hosts[0]]._cluster_dns_bulk.results | default([]))
+        | selectattr('rc', 'defined')
+        | selectattr('rc', 'equalto', 0)
+        | list
+      }}
+  when:
+    - ansible_play_hosts | length > 0
+    - hostvars[ansible_play_hosts[0]]._cluster_dns_bulk is defined
+  run_once: true
+
+- name: Merge getent output into inventory hostname -> IPv4 map
+  ansible.builtin.set_fact:
+    _cluster_dns_by_inv: "{{ _cluster_dns_by_inv | combine({ item.item: _ip }) }}"
+  vars:
+    _line0: "{{ item.stdout_lines | default([]) | first | default('') }}"
+    _ip: "{{ _line0.split() | first | default('') }}"
+    _rows: "{{ hostvars[ansible_play_hosts[0]]._cluster_dns_ok_rows | default([]) }}"
+  loop: "{{ _rows }}"
+  when:
+    - ansible_play_hosts | length > 0
+    - (_rows | length) > 0
+    - _ip is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}$')
+
+- name: Resolve IPv4 for each inventory host
+  ansible.builtin.set_fact:
+    _cluster_resolved_ips: "{{ _cluster_resolved_ips | default({}) | combine({ item: (_final | trim) }) }}"
+  vars:
+    hv: "{{ hostvars[item] }}"
+    _ah: "{{ hv.ansible_host | default('') | trim }}"
+    _literal: "{{ _ah if (_ah | length > 0 and _ah is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}$')) else '' }}"
+    _from_dns: "{{ _cluster_dns_by_inv[item] | default('') | trim }}"
+    _from_facts: "{{ lookup('template', 'cluster_host_ip.j2', template_vars=dict(h=hv)) | trim }}"
+    _final: >-
+      {% if hv.cluster_host_ipv4 is defined and (hv.cluster_host_ipv4 | trim | length) > 0 %}
+      {{ hv.cluster_host_ipv4 | trim }}
+      {% elif _literal | length > 0 %}
+      {{ _literal }}
+      {% elif _from_dns | length > 0 %}
+      {{ _from_dns }}
+      {% else %}
+      {{ _from_facts }}
+      {% endif %}
+  loop: "{{ groups['all'] | sort }}"
+  when: hostvars[item].ansible_host is defined
+
+- name: Require an IPv4 for every host when managing /etc/hosts block
+  ansible.builtin.assert:
+    that:
+      - (_cluster_resolved_ips[item] | default('') | trim | length) > 0
+    fail_msg: >-
+      Cannot resolve IPv4 for {{ item }} (ansible_host {{ hostvars[item].ansible_host | default('') }}).
+      Fix DNS on the controller (getent ahostsv4), set cluster_host_ipv4 in host_vars, or enable facts.
+  loop: "{{ groups['all'] | sort }}"
+  when: hostvars[item].ansible_host is defined
+
+- name: Build cluster hosts block (IP + gmh-*.ha only)
+  ansible.builtin.set_fact:
+    cluster_hosts_block: |
+      {% for inv in groups['all'] | sort %}
+      {% if hostvars[inv].ansible_host is defined %}
+      {{ _cluster_resolved_ips[inv] }}	{{ hostvars[inv].ansible_host }}
+
+      {% endif %}
+      {% endfor %}
+
+- name: Add cluster host entries to /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED MYSQL HA CLUSTER"
+    block: "{{ cluster_hosts_block }}"
+    insertafter: EOF

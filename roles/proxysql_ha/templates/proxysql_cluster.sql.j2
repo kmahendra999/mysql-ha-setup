@@ -1,0 +1,39 @@
+-- {{ ansible_managed }} — steps 11–14 (hostgroups 10 writer, 20 readers)
+
+DELETE FROM mysql_servers;
+INSERT INTO mysql_servers(hostgroup_id,hostname,port) VALUES
+(10,'{{ proxysql_mysql_master }}',3306)
+{% for s in proxysql_mysql_slaves %}
+,(20,'{{ s }}',3306)
+{% endfor %};
+
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+
+DELETE FROM mysql_users WHERE username IN ('{{ mysql_app_user }}','root');
+INSERT INTO mysql_users(username,password,default_hostgroup)
+VALUES ('{{ mysql_app_user }}','{{ mysql_app_password }}',10);
+INSERT INTO mysql_users (username,password,default_hostgroup)
+VALUES ('root','{{ mysql_root_proxysql_password }}',10);
+
+LOAD MYSQL USERS TO RUNTIME;
+SAVE MYSQL USERS TO DISK;
+
+UPDATE global_variables SET variable_value='{{ mysql_monitor_user }}' WHERE variable_name='mysql-monitor_username';
+UPDATE global_variables SET variable_value='{{ mysql_monitor_password }}' WHERE variable_name='mysql-monitor_password';
+LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+SET mysql-monitor_replication_lag_interval=10000;
+SET mysql-monitor_read_only_interval=1500;
+LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+UPDATE global_variables SET variable_value='0.0.0.0:{{ proxysql_mysql_listen_port | default(3306) }}' WHERE variable_name='mysql-interfaces';
+LOAD MYSQL VARIABLES TO RUNTIME;
+SAVE MYSQL VARIABLES TO DISK;
+
+DELETE FROM scheduler WHERE id=1;
+INSERT INTO scheduler (id,active,interval_ms,filename) VALUES (1,1,5000,'/usr/local/bin/proxysql_local_failover.sh');
+LOAD SCHEDULER TO RUNTIME;
+SAVE SCHEDULER TO DISK;

@@ -1,0 +1,154 @@
+---
+# Ensure root can authenticate for automated SQL (after package install).
+# sql_log_bin=0 so root password / grants are not replicated (avoids ER_CANNOT_USER on replicas).
+#
+# Order: (1) mysql CLI + temp [client] defaults file, (2) unix socket, (3) skip-grant-tables reset
+# for nodes where root never got debconf password (e.g. --initialize-insecure in error log).
+
+- name: Stage ephemeral mysql client defaults for root bootstrap
+  ansible.builtin.template:
+    src: bootstrap_root.my.cnf.j2
+    dest: /tmp/ansible_mysql_bootstrap.cnf
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Stage root@localhost bootstrap SQL (turn off replica read_only, then ALTER USER)
+  ansible.builtin.copy:
+    dest: /tmp/ansible_root_localhost.sql
+    mode: "0600"
+    content: |
+      SET SESSION sql_log_bin = 0;
+      SET GLOBAL super_read_only = 0;
+      SET GLOBAL read_only = 0;
+      ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password | replace("'", "''") }}';
+      GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
+      FLUSH PRIVILEGES;
+      SET SESSION sql_log_bin = 1;
+  no_log: true
+
+- name: Apply root@localhost bootstrap
+  block:
+    - name: Try password via defaults-extra-file, then unix socket
+      block:
+        - name: Run bootstrap SQL using password in defaults-extra-file
+          ansible.builtin.shell: |
+            set -euo pipefail
+            mysql --defaults-extra-file=/tmp/ansible_mysql_bootstrap.cnf < /tmp/ansible_root_localhost.sql
+          args:
+            executable: /bin/bash
+          register: mysql_root_bootstrap_pw
+          changed_when: mysql_root_bootstrap_pw.rc == 0
+          no_log: true
+      rescue:
+        - name: Run bootstrap SQL using unix socket only (auth_socket installs)
+          ansible.builtin.shell: |
+            set -euo pipefail
+            mysql -uroot -S /var/run/mysqld/mysqld.sock < /tmp/ansible_root_localhost.sql
+          args:
+            executable: /bin/bash
+          register: mysql_root_bootstrap_socket
+          changed_when: mysql_root_bootstrap_socket.rc == 0
+          no_log: true
+  rescue:
+    - name: Skip-grant-tables reset (root password unknown / empty-password data directory)
+      ansible.builtin.include_tasks: skip_grant_root.yml
+
+- name: Remove ephemeral bootstrap credentials file
+  ansible.builtin.file:
+    path: /tmp/ansible_mysql_bootstrap.cnf
+    state: absent
+  no_log: true
+
+- name: Remove temporary root bootstrap SQL
+  ansible.builtin.file:
+    path: /tmp/ansible_root_localhost.sql
+    state: absent
+
+# Replica mysqld.cnf enables super_read_only; CREATE USER is blocked until relaxed (same as replication role).
+- name: Allow DDL on replicas for root@ProxySQL-router grants
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET GLOBAL super_read_only = 0
+      - SET GLOBAL read_only = 0
+  when: inventory_hostname in groups['mysql_slaves']
+
+# Match mysql_users root password in proxysql_cluster.sql.j2 (mysql_root_proxysql_password).
+- name: Grant root for connections forwarded through ProxySQL (no binlog)
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET SESSION sql_log_bin = 0
+      - "CREATE USER IF NOT EXISTS 'root'@'{{ item }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_proxysql_password }}'"
+      - "ALTER USER 'root'@'{{ item }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_proxysql_password }}'"
+      - "GRANT ALL PRIVILEGES ON *.* TO 'root'@'{{ item }}' WITH GRANT OPTION"
+      - FLUSH PRIVILEGES
+      - SET SESSION sql_log_bin = 1
+  loop: "{{ mysql_proxysql_backend_client_hostnames }}"
+  loop_control:
+    label: "{{ item }}"
+  vars:
+    mysql_proxysql_backend_client_hostnames: "{{ groups['proxysql'] | map('extract', hostvars, 'ansible_host') | list | sort }}"
+
+- name: Restore read-only on replicas
+  community.mysql.mysql_query:
+    login_user: root
+    login_password: "{{ mysql_root_password }}"
+    login_unix_socket: /var/run/mysqld/mysqld.sock
+    config_file: false
+    query:
+      - SET GLOBAL READ_ONLY = 1
+      - SET GLOBAL SUPER_READ_ONLY = 1
+  when: inventory_hostname in groups['mysql_slaves']
+
+- name: Deploy temporary root client config on DB nodes
+  ansible.builtin.template:
+    src: root_my.cnf.j2
+    dest: /root/.my.cnf
+    owner: root
+    group: root
+    mode: "0600"
+
+# Stale @@server_id (e.g. after fixing host_vars) causes replica IO error 13117: source and replica
+# have equal server ids. Restart picks up server-id from mysqld.cnf.j2.
+- name: Read running @@server_id (compare to inventory)
+  ansible.builtin.shell: mysql --defaults-extra-file=/root/.my.cnf -NBe "SELECT @@GLOBAL.server_id"
+  register: mysql_effective_server_id
+  changed_when: false
+  failed_when: false
+
+- name: Restart MySQL when @@server_id does not match mysql_server_id
+  ansible.builtin.systemd:
+    name: mysql
+    state: restarted
+  when:
+    - mysql_effective_server_id.rc == 0
+    - (mysql_effective_server_id.stdout | trim | int) != (mysql_server_id | int)
+
+- name: Re-read @@server_id after any restart
+  ansible.builtin.shell: mysql --defaults-extra-file=/root/.my.cnf -NBe "SELECT @@GLOBAL.server_id"
+  register: mysql_effective_server_id_verify
+  changed_when: false
+  failed_when: false
+  when: mysql_effective_server_id.rc == 0
+
+- name: Assert @@server_id matches inventory mysql_server_id
+  ansible.builtin.assert:
+    that:
+      - mysql_effective_server_id_verify.rc == 0
+      - (mysql_effective_server_id_verify.stdout | trim | int) == (mysql_server_id | int)
+    fail_msg: >-
+      MySQL @@server_id is {{ mysql_effective_server_id_verify.stdout | default('unknown') }} but
+      inventory mysql_server_id is {{ mysql_server_id }}. Check that ansible_host in inventory/hosts.yml
+      points at this VM and that host_vars/{{ inventory_hostname }}.yml defines the correct id.
+  when:
+    - mysql_effective_server_id.rc == 0
+    - not (mysql_effective_server_id_verify.skipped | default(false))

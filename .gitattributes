@@ -1,0 +1,2 @@
+# Avoid Windows CRLF breaking Linux shebangs (bash\r)
+*.sh text eol=lf

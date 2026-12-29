@@ -1,0 +1,183 @@
+---
+# So DB nodes get self FQDN resolution even when only --tags mysql is run (without step 1 hosts).
+- name: Optional /etc/hosts self-alias for ansible_host (DNS hairpin)
+  ansible.builtin.include_role:
+    name: etc_hosts_cluster
+    tasks_from: self_alias.yml
+
+- name: Ensure inventory ansible_host is set (DNS name used for report_host and all replication)
+  ansible.builtin.assert:
+    that:
+      - ansible_host is defined
+      - (ansible_host | string | trim | length) > 0
+    fail_msg: "Set ansible_host in inventory/hosts.yml for {{ inventory_hostname }} (e.g. gmh-hyd-mysql1.ha)."
+
+- name: Masters must define mysql_auto_increment_offset (1 / 2 / 3 per region)
+  ansible.builtin.assert:
+    that:
+      - (mysql_auto_increment_offset | default(0)) | int in [1, 2, 3]
+    fail_msg: "Set mysql_auto_increment_offset in host_vars for each master (India=1, US=2, London=3)"
+  when: mysql_is_master | bool
+
+- name: Set mysql_report_hostname fact (must match DNS name peers use)
+  ansible.builtin.set_fact:
+    mysql_report_hostname: "{{ ansible_host }}"
+
+- name: Ensure playbook files directory exists on control node
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/files"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Stat MySQL bundle on control node
+  ansible.builtin.stat:
+    path: "{{ mysql_bundle_local_path }}"
+  register: mysql_bundle_local_stat
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Download MySQL bundle on control node (once)
+  when: not mysql_bundle_local_stat.stat.exists
+  delegate_to: localhost
+  run_once: true
+  become: false
+  block:
+    - name: Fetch MySQL bundle (get_url)
+      ansible.builtin.get_url:
+        url: "{{ mysql_bundle_url }}"
+        dest: "{{ mysql_bundle_local_path }}"
+        mode: "0644"
+        timeout: 120
+
+  rescue:
+    - name: Fetch MySQL bundle (wget fallback)
+      ansible.builtin.command:
+        argv:
+          - wget
+          - -q
+          - "--timeout=60"
+          - "--tries=2"
+          - "-O"
+          - "{{ mysql_bundle_local_path }}"
+          - "{{ mysql_bundle_url }}"
+      changed_when: true
+
+- name: Verify MySQL bundle on control node
+  ansible.builtin.stat:
+    path: "{{ mysql_bundle_local_path }}"
+  register: mysql_bundle_local_verify
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Fail if MySQL bundle is missing on controller
+  ansible.builtin.assert:
+    that:
+      - mysql_bundle_local_verify.stat.exists | default(false)
+      - (mysql_bundle_local_verify.stat.size | default(0) | int) > 1000000
+    fail_msg: >-
+      Could not download the MySQL deb bundle to the controller (403/blocking is common).
+      On the machine where you run ansible-playbook, save the file as:
+      {{ mysql_bundle_local_path }}
+      then re-run. Direct URL: {{ mysql_bundle_url }}
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Install packages for MySQL bundle install
+  ansible.builtin.apt:
+    name:
+      - tar
+      - gnupg
+      - debconf-utils
+      - python3-pymysql
+      - rsync
+    state: present
+    update_cache: true
+
+- name: Check installed MySQL version
+  ansible.builtin.shell: command -v mysql >/dev/null 2>&1 && mysql --version || echo "mysql_not_installed"
+  register: mysql_version_check
+  changed_when: false
+
+- name: Create bundle directory
+  ansible.builtin.file:
+    path: "{{ mysql_bundle_dir }}"
+    state: directory
+    mode: "0755"
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+
+# Bundle is on the control node under files/; copy → tar -xvf → apt install …
+- name: Copy MySQL deb bundle from control node to host
+  ansible.builtin.copy:
+    src: "{{ mysql_bundle_local_path }}"
+    dest: "{{ mysql_bundle_tar }}"
+    mode: "0644"
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+
+- name: Extract MySQL deb bundle (tar -xvf)
+  ansible.builtin.command:
+    argv:
+      - tar
+      - -xvf
+      - "{{ mysql_bundle_tar_name }}"
+    chdir: "{{ mysql_bundle_dir }}"
+    creates: "{{ mysql_bundle_dir }}/mysql-common_8.0.33-1ubuntu22.04_amd64.deb"
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+
+- name: Preseed MySQL root password (unattended apt install)
+  ansible.builtin.shell: |
+    set -e
+    echo "mysql-community-server mysql-community-server/root-pass password {{ mysql_root_password }}" | debconf-set-selections
+    echo "mysql-community-server mysql-community-server/re-root-pass password {{ mysql_root_password }}" | debconf-set-selections
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+  changed_when: true
+
+- name: Install MySQL debs from bundle (apt install ./*.deb -y)
+  ansible.builtin.shell: |
+    set -e
+    cd "{{ mysql_bundle_dir }}"
+    DEBIAN_FRONTEND=noninteractive apt install -y ./*.deb
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+  changed_when: true
+
+- name: systemctl daemon-reload
+  ansible.builtin.command: systemctl daemon-reload
+  when: "'8.0.33' not in mysql_version_check.stdout | default('')"
+  changed_when: true
+
+- name: Stop MySQL before datadir layout and mysqld.cnf
+  ansible.builtin.systemd:
+    name: mysql
+    state: stopped
+  failed_when: false
+
+- name: Prepare MySQL datadir (custom path, migration from /var/lib/mysql, AppArmor)
+  ansible.builtin.import_tasks: datadir.yml
+
+- name: Deploy mysqld.cnf (steps 4–5, same template for master/slave)
+  ansible.builtin.template:
+    src: mysqld.cnf.j2
+    dest: /etc/mysql/mysql.conf.d/mysqld.cnf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart mysql
+
+- name: Flush handlers so AppArmor and mysqld.cnf apply before first start
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure MySQL is enabled and running
+  ansible.builtin.systemd:
+    name: mysql
+    enabled: true
+    state: started
+
+- name: mysql --version (verify)
+  ansible.builtin.command: mysql --version
+  register: mysql_version_report
+  changed_when: false

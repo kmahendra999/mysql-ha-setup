@@ -1,0 +1,120 @@
+---
+# Custom datadir: create path, copy from package default after first install, AppArmor on Ubuntu.
+- name: Ensure parent directory for custom MySQL datadir exists
+  ansible.builtin.file:
+    path: "{{ mysql_datadir | dirname }}"
+    state: directory
+    mode: "0755"
+  when:
+    - mysql_datadir != '/var/lib/mysql'
+    - (mysql_datadir | dirname | length) > 1
+
+- name: Ensure custom MySQL datadir directory exists
+  ansible.builtin.file:
+    path: "{{ mysql_datadir }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: "0750"
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Stat default datadir (package layout)
+  ansible.builtin.stat:
+    path: /var/lib/mysql/mysql
+  register: _mysql_datadir_default_mysql
+
+# MySQL 8 bundles differ slightly: DD may show as datadir/mysql.ibd, ibdata1, and/or mysql/user.ibd.
+- name: Stat mysql.ibd in custom datadir (before copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/mysql.ibd"
+  register: _mysql_pre_ibd
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Stat ibdata1 in custom datadir (before copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/ibdata1"
+  register: _mysql_pre_ibdata1
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Stat mysql/user.ibd in custom datadir (before copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/mysql/user.ibd"
+  register: _mysql_pre_user_ibd
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Decide if custom datadir already looks initialized
+  ansible.builtin.set_fact:
+    _mysql_custom_datadir_ready: "{{ (_mysql_pre_ibd.stat.exists | default(false) and (_mysql_pre_ibd.stat.size | default(0) | int) > 10240) or (_mysql_pre_ibdata1.stat.exists | default(false) and (_mysql_pre_ibdata1.stat.size | default(0) | int) > 1048576) or (_mysql_pre_user_ibd.stat.exists | default(false) and (_mysql_pre_user_ibd.stat.size | default(0) | int) > 10240) }}"
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Copy MySQL files from /var/lib/mysql to custom datadir
+  ansible.builtin.command:
+    argv:
+      - rsync
+      - -aHAX
+      - /var/lib/mysql/
+      - "{{ mysql_datadir }}/"
+  when:
+    - mysql_datadir != '/var/lib/mysql'
+    - _mysql_datadir_default_mysql.stat.exists | default(false)
+    - not (_mysql_custom_datadir_ready | default(false) | bool)
+  register: _mysql_datadir_rsync
+  changed_when: true
+
+- name: Ensure ownership on custom datadir after copy
+  ansible.builtin.command:
+    argv:
+      - chown
+      - -R
+      - mysql:mysql
+      - "{{ mysql_datadir }}"
+  when:
+    - mysql_datadir != '/var/lib/mysql'
+    - _mysql_datadir_rsync is not skipped
+  changed_when: true
+
+- name: Stat mysql.ibd in custom datadir (after copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/mysql.ibd"
+  register: _mysql_post_ibd
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Stat ibdata1 in custom datadir (after copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/ibdata1"
+  register: _mysql_post_ibdata1
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Stat mysql/user.ibd in custom datadir (after copy)
+  ansible.builtin.stat:
+    path: "{{ mysql_datadir }}/mysql/user.ibd"
+  register: _mysql_post_user_ibd
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Fail if custom datadir is still unusable
+  ansible.builtin.assert:
+    that:
+      - (_mysql_post_ibd.stat.exists | default(false) and (_mysql_post_ibd.stat.size | default(0) | int) > 10240) or (_mysql_post_ibdata1.stat.exists | default(false) and (_mysql_post_ibdata1.stat.size | default(0) | int) > 1048576) or (_mysql_post_user_ibd.stat.exists | default(false) and (_mysql_post_user_ibd.stat.size | default(0) | int) > 10240)
+    fail_msg: >-
+      {{ mysql_datadir }} does not look like a valid MySQL 8 datadir after copy (expected mysql.ibd, ibdata1, or mysql/user.ibd with plausible sizes).
+      On the server run: ls -la /var/lib/mysql /data/mysql
+      If /var/lib/mysql is empty, reinstall mysql-community-server from the bundle, then re-run. If /data/mysql is a stale partial tree: rm -rf {{ mysql_datadir }}/* and re-run.
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: Ensure AppArmor local include directory exists
+  ansible.builtin.file:
+    path: /etc/apparmor.d/local
+    state: directory
+    mode: "0755"
+  when: mysql_datadir != '/var/lib/mysql'
+
+- name: AppArmor local rules for custom MySQL datadir
+  ansible.builtin.copy:
+    dest: /etc/apparmor.d/local/usr.sbin.mysqld
+    content: |
+      # mysql_ha_common: allow custom datadir (do not edit by hand; re-run Ansible to update)
+      {{ mysql_datadir }}/ r,
+      {{ mysql_datadir }}/** rwk,
+    mode: "0644"
+  when: mysql_datadir != '/var/lib/mysql'
+  notify: Reload AppArmor MySQL profile

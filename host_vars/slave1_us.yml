@@ -1,0 +1,4 @@
+---
+mysql_server_id: 105
+mysql_is_master: false
+mysql_region: us
